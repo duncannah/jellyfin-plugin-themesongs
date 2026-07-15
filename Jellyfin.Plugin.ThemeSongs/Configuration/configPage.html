@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Theme Songs</title>
+</head>
+<body>
+    <div id="ThemeSongsConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+        <div data-role="content">
+            <div class="content-primary">
+                <form id="ThemeSongsConfigForm">
+                    <div class="verticalSection verticalSection-extrabottompadding">
+                        <div class="sectionTitleContainer flex align-items-center">
+                            <h2 class="sectionTitle">Theme Songs</h2>
+                        </div>
+
+                        <div class="inputContainer">
+                            <input is="emby-input" type="text" id="ThemeUrlTemplate" required label="Theme URL template" />
+                            <div class="fieldDescription">
+                                Required. URL of the theme service. The <code>{tvdbId}</code> placeholder is replaced with the numeric TheTVDB id of the series.</code>.
+                            </div>
+                        </div>
+
+                        <div class="inputContainer">
+                            <input is="emby-input" type="number" id="RefreshIntervalDays" min="0" max="365" label="Revalidate cached themes every (days)" />
+                            <div class="fieldDescription">
+                                How often an already downloaded theme is revalidated with a conditional request (unchanged themes are not re-downloaded). Set to 0 to never contact the service again for cached themes.
+                            </div>
+                        </div>
+
+                        <div class="inputContainer">
+                            <input is="emby-input" type="number" id="RetryNotFoundDays" min="1" max="365" label="Retry missing themes after (days)" />
+                            <div class="fieldDescription">
+                                How long to wait before asking the service again for a series whose theme was not found.
+                            </div>
+                        </div>
+
+                        <div class="inputContainer">
+                            <input is="emby-input" type="number" id="MaxConcurrentDownloads" min="1" max="8" label="Maximum concurrent downloads" />
+                        </div>
+
+                        <div class="checkboxContainer checkboxContainer-withDescription">
+                            <label>
+                                <input is="emby-checkbox" type="checkbox" id="CleanupOnSeriesRemoval" />
+                                <span>Delete cached theme when a series is removed</span>
+                            </label>
+                        </div>
+
+                        <div class="checkboxContainer checkboxContainer-withDescription">
+                            <label>
+                                <input is="emby-checkbox" type="checkbox" id="CleanOrphanedThemes" />
+                                <span>Delete cached themes that no longer match any series during sync</span>
+                            </label>
+                        </div>
+
+                        <div>
+                            <button is="emby-button" type="submit" class="raised button-submit block emby-button">
+                                <span>Save</span>
+                            </button>
+                        </div>
+
+                        <div class="fieldDescription" style="margin-top: 1em;">
+                            Themes are stored in the server data directory (<code>data/themesongs</code>) and played through Jellyfin's native theme song support. Make sure "Play theme songs" is enabled in the client's display settings. Run the "Sync TV theme songs" scheduled task to fetch themes immediately.
+                        </div>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <script type="text/javascript">
+            (function () {
+                var pluginId = '511e6f85-5f50-49d0-980b-06ecafcf3596';
+
+                function loadConfig(page) {
+                    Dashboard.showLoadingMsg();
+                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                        page.querySelector('#ThemeUrlTemplate').value = config.ThemeUrlTemplate || '';
+                        page.querySelector('#RefreshIntervalDays').value = config.RefreshIntervalDays;
+                        page.querySelector('#RetryNotFoundDays').value = config.RetryNotFoundDays;
+                        page.querySelector('#MaxConcurrentDownloads').value = config.MaxConcurrentDownloads;
+                        page.querySelector('#CleanupOnSeriesRemoval').checked = config.CleanupOnSeriesRemoval;
+                        page.querySelector('#CleanOrphanedThemes').checked = config.CleanOrphanedThemes;
+                        Dashboard.hideLoadingMsg();
+                    });
+                }
+
+                document.querySelector('#ThemeSongsConfigPage').addEventListener('pageshow', function () {
+                    loadConfig(this);
+                });
+
+                document.querySelector('#ThemeSongsConfigForm').addEventListener('submit', function (e) {
+                    e.preventDefault();
+                    Dashboard.showLoadingMsg();
+                    var page = document.querySelector('#ThemeSongsConfigPage');
+                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                        config.ThemeUrlTemplate = page.querySelector('#ThemeUrlTemplate').value;
+                        config.RefreshIntervalDays = parseInt(page.querySelector('#RefreshIntervalDays').value, 10) || 0;
+                        config.RetryNotFoundDays = parseInt(page.querySelector('#RetryNotFoundDays').value, 10) || 7;
+                        config.MaxConcurrentDownloads = parseInt(page.querySelector('#MaxConcurrentDownloads').value, 10) || 4;
+                        config.CleanupOnSeriesRemoval = page.querySelector('#CleanupOnSeriesRemoval').checked;
+                        config.CleanOrphanedThemes = page.querySelector('#CleanOrphanedThemes').checked;
+                        ApiClient.updatePluginConfiguration(pluginId, config).then(function (result) {
+                            Dashboard.processPluginConfigurationUpdateResult(result);
+                        });
+                    });
+                    return false;
+                });
+            })();
+        </script>
+    </div>
+</body>
+</html>
