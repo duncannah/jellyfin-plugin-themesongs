@@ -1,10 +1,10 @@
 # Jellyfin Theme Songs Plugin
 
 <a href="https://github.com/SalGnt/jellyfin-plugin-theme-songs">
-<img alt="MIT License" src="https://img.shields.io/github/license/SalGnt/jellyfin-plugin-theme-songs.svg"/>
+<img alt="MIT License" src="https://img.shields.io/github/license/SalGnt/jellyfin-plugin-themesongs.svg"/>
 </a>
 <a href="https://github.com/SalGnt/jellyfin-plugin-theme-songs/releases">
-<img alt="Current Release" src="https://img.shields.io/github/release/SalGnt/jellyfin-plugin-theme-songs.svg"/>
+<img alt="Current Release" src="https://img.shields.io/github/release/SalGnt/jellyfin-plugin-themesongs.svg"/>
 </a>
 
 ## About
