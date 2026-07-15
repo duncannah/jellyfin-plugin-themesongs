@@ -1,0 +1,16 @@
+name: "Theme Songs"
+guid: "511e6f85-5f50-49d0-980b-06ecafcf3596"
+imageUrl: ""
+version: 1
+targetAbi: "10.11.0.0"
+framework: "net9.0"
+owner: "SalGnt"
+overview: "Add TV show theme songs"
+description: >
+  Fetches TV show theme songs from a theme service URL, caches them in the server data directory and registers them as native Jellyfin theme songs. They play automatically when browsing a show, without touching your media folders or spinning up media disks.
+
+category: "MoviesAndShows"
+artifacts:
+  - "Jellyfin.Plugin.ThemeSongs.dll"
+changelog: |-
+  - Initial Release
