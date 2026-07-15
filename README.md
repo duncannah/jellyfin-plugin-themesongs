@@ -52,9 +52,13 @@ jprm plugin build . --output ./artifacts
 
 See the [JPRM documentation](https://github.com/oddstr13/jellyfin-plugin-repository-manager) for how to add the resulting zip to a plugin manifest (`manifest.json`) so it can be installed from the Jellyfin plugin catalog.
 
-## AI Disclaimer
+## Disclaimer
 
-Portions of this repository may include code generated or assisted by AI tools. All AI-generated contributions have been reviewed and, where appropriate, modified by the project maintainers. While reasonable efforts have been made to ensure correctness and quality, **users should independently verify the code before relying on it in production environments**.
+This plugin is provided as-is, with no warranty of any kind. The authors are not responsible for any data loss, service disruption, or other issues that may result from installing or using it. **Use at your own risk.**
+
+### AI
+
+Portions of this repository may include code generated or assisted by AI tools. All AI-generated contributions have been reviewed and, where appropriate, modified by the project maintainers. While reasonable efforts have been made to ensure correctness and quality, **users should independently verify the code before relying on it in production environments.**
 
 ## Licence
 
