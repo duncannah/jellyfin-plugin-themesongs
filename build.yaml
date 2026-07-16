@@ -1,7 +1,7 @@
 name: "Theme Songs"
 guid: "511e6f85-5f50-49d0-980b-06ecafcf3596"
 imageUrl: ""
-version: 1
+version: 2
 targetAbi: "10.11.0.0"
 framework: "net9.0"
 owner: "SalGnt"
@@ -13,4 +13,4 @@ category: "MoviesAndShows"
 artifacts:
   - "Jellyfin.Plugin.ThemeSongs.dll"
 changelog: |-
-  - Initial Release
+  - Fixed the theme song sync task sending a separate "Added to Jellyfin" notification per show instead of one for the whole sync.

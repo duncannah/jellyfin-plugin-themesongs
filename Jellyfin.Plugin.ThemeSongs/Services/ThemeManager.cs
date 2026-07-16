@@ -89,46 +89,122 @@ public class ThemeManager
 
         _logger.LogInformation("Syncing themes for {Count} series", candidates.Count);
 
+        // Downloads (phase 1) are network-bound and can take far longer than
+        // Jellyfin's library-update batching window (30s by default). Creating
+        // each series' theme song item as soon as its download finished used to
+        // spread item creation across that whole window, so the server flushed
+        // a separate "added to library" notification per theme song instead of
+        // one for the sync. Downloading first and creating library items together
+        // afterwards (phase 2) keeps every creation inside a single batch.
+        var themed = new ConcurrentBag<(Series Series, long TvdbId)>();
         var completed = 0;
-        using var semaphore = new SemaphoreSlim(Math.Clamp(config.MaxConcurrentDownloads, 1, 8));
-        var tasks = candidates.Select(async candidate =>
+        using (var semaphore = new SemaphoreSlim(Math.Clamp(config.MaxConcurrentDownloads, 1, 8)))
         {
-            await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var downloadTasks = candidates.Select(async candidate =>
+            {
+                await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    var hasTheme = await _downloader.EnsureThemeAsync(candidate.TvdbId, cancellationToken).ConfigureAwait(false);
+                    if (hasTheme)
+                    {
+                        themed.Add(candidate);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Theme download failed for series {Name}", candidate.Series.Name);
+                }
+                finally
+                {
+                    semaphore.Release();
+                    var done = Interlocked.Increment(ref completed);
+                    progress?.Report(done * 50.0 / Math.Max(1, candidates.Count));
+                }
+            });
+
             try
             {
-                await SyncSeriesAsync(candidate.Series, candidate.TvdbId, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Theme sync failed for series {Name}", candidate.Series.Name);
+                await Task.WhenAll(downloadTasks).ConfigureAwait(false);
+
+                await LinkThemesAsync(themed, progress, cancellationToken).ConfigureAwait(false);
+
+                if (config.CleanOrphanedThemes)
+                {
+                    CleanOrphans(candidates.Select(c => c.TvdbId).ToHashSet());
+                }
             }
             finally
             {
-                semaphore.Release();
-                var done = Interlocked.Increment(ref completed);
-                progress?.Report(done * 100.0 / Math.Max(1, candidates.Count));
+                _cache.SaveState();
             }
-        });
+        }
+
+        progress?.Report(100);
+    }
+
+    /// <summary>
+    /// Registers and links theme songs for series whose theme is already
+    /// downloaded. New audio items are created in a single batch so the server
+    /// reports them as one library change instead of one per item.
+    /// </summary>
+    /// <param name="themed">Series with a confirmed cached theme.</param>
+    /// <param name="progress">Progress reporter (0-100), continuing from the 50% mark left by downloads.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task representing the link pass.</returns>
+    private async Task LinkThemesAsync(IReadOnlyCollection<(Series Series, long TvdbId)> themed, IProgress<double>? progress, CancellationToken cancellationToken)
+    {
+        var newAudios = new List<(Series Series, Audio Audio)>();
+
+        foreach (var (series, tvdbId) in themed)
+        {
+            if (!_inFlight.TryAdd(series.Id, 0))
+            {
+                continue;
+            }
+
+            var (audio, isNew) = GetOrBuildAudioItem(series, tvdbId);
+            if (isNew)
+            {
+                newAudios.Add((series, audio));
+            }
+            else
+            {
+                await EnsureExistingAudioLinkedAsync(audio, series, cancellationToken).ConfigureAwait(false);
+                _inFlight.TryRemove(series.Id, out _);
+            }
+        }
 
         try
         {
-            await Task.WhenAll(tasks).ConfigureAwait(false);
-
-            if (config.CleanOrphanedThemes)
+            if (newAudios.Count > 0)
             {
-                CleanOrphans(candidates.Select(c => c.TvdbId).ToHashSet());
+                _libraryManager.CreateItems(newAudios.Select(x => (BaseItem)x.Audio).ToList(), null, cancellationToken);
+                _logger.LogInformation("Registered {Count} theme songs", newAudios.Count);
+            }
+
+            var completed = 0;
+            foreach (var (series, audio) in newAudios)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await FinalizeNewAudioItemAsync(audio, cancellationToken).ConfigureAwait(false);
+                await EnsureLinkedAsync(series, audio.Id, cancellationToken).ConfigureAwait(false);
+
+                completed++;
+                progress?.Report(50 + (completed * 50.0 / Math.Max(1, newAudios.Count)));
             }
         }
         finally
         {
-            _cache.SaveState();
+            foreach (var (series, _) in newAudios)
+            {
+                _inFlight.TryRemove(series.Id, out _);
+            }
         }
-
-        progress?.Report(100);
     }
 
     /// <summary>
@@ -257,21 +333,31 @@ public class ThemeManager
 
     private async Task<Audio?> EnsureAudioItemAsync(Series series, long tvdbId, CancellationToken cancellationToken)
     {
+        var (audio, isNew) = GetOrBuildAudioItem(series, tvdbId);
+
+        if (!isNew)
+        {
+            await EnsureExistingAudioLinkedAsync(audio, series, cancellationToken).ConfigureAwait(false);
+            return audio;
+        }
+
+        _libraryManager.CreateItem(audio, null);
+        await FinalizeNewAudioItemAsync(audio, cancellationToken).ConfigureAwait(false);
+        return audio;
+    }
+
+    /// <summary>
+    /// Looks up the theme's audio item, or builds (but does not create) a new
+    /// one when it doesn't exist yet.
+    /// </summary>
+    private (Audio Audio, bool IsNew) GetOrBuildAudioItem(Series series, long tvdbId)
+    {
         var path = _cache.GetThemePath(tvdbId);
         var id = _libraryManager.GetNewItemId(path, typeof(Audio));
 
         if (_libraryManager.GetItemById(id) is Audio existing)
         {
-            if (existing.OwnerId != series.Id || existing.ExtraType != ExtraType.ThemeSong)
-            {
-                existing.OwnerId = series.Id;
-                existing.ExtraType = ExtraType.ThemeSong;
-                await _libraryManager
-                    .UpdateItemAsync(existing, null!, ItemUpdateType.MetadataEdit, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            return existing;
+            return (existing, false);
         }
 
         var audio = new Audio
@@ -286,8 +372,23 @@ public class ThemeManager
             DateModified = DateTime.UtcNow
         };
 
-        _libraryManager.CreateItem(audio, null);
+        return (audio, true);
+    }
 
+    private async Task EnsureExistingAudioLinkedAsync(Audio existing, Series series, CancellationToken cancellationToken)
+    {
+        if (existing.OwnerId != series.Id || existing.ExtraType != ExtraType.ThemeSong)
+        {
+            existing.OwnerId = series.Id;
+            existing.ExtraType = ExtraType.ThemeSong;
+            await _libraryManager
+                .UpdateItemAsync(existing, null!, ItemUpdateType.MetadataEdit, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private async Task FinalizeNewAudioItemAsync(Audio audio, CancellationToken cancellationToken)
+    {
         try
         {
             // Probe the file so container, duration and stream info are available for playback.
@@ -302,11 +403,10 @@ public class ThemeManager
         catch (Exception ex)
         {
             // Playback can still work via transcoding; don't fail the sync.
-            _logger.LogWarning(ex, "Failed to probe theme file {Path}", path);
+            _logger.LogWarning(ex, "Failed to probe theme file {Path}", audio.Path);
         }
 
-        _logger.LogInformation("Registered theme song for series {Name}", series.Name);
-        return audio;
+        _logger.LogInformation("Registered theme song {Name}", audio.Name);
     }
 
     private async Task EnsureLinkedAsync(Series series, Guid audioId, CancellationToken cancellationToken)
