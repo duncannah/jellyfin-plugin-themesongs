@@ -192,7 +192,6 @@ public class ThemeManager
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 await FinalizeNewAudioItemAsync(audio, cancellationToken).ConfigureAwait(false);
-                await EnsureLinkedAsync(series, audio.Id, cancellationToken).ConfigureAwait(false);
 
                 completed++;
                 progress?.Report(50 + (completed * 50.0 / Math.Max(1, newAudios.Count)));
@@ -226,8 +225,9 @@ public class ThemeManager
     }
 
     /// <summary>
-    /// Relinks the cached theme of a series if a library scan rewrote its extras.
-    /// Cheap: no network access, and a no-op unless the link is actually missing.
+    /// Restores the cached theme record if a library scan removed it.
+    /// Jellyfin 12 queries extras by OwnerId; no series-side link is needed.
+    /// No network access is required.
     /// </summary>
     /// <param name="series">The series.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
@@ -246,11 +246,7 @@ public class ThemeManager
 
         try
         {
-            var audio = await EnsureAudioItemAsync(series, tvdbId, cancellationToken).ConfigureAwait(false);
-            if (audio is not null)
-            {
-                await EnsureLinkedAsync(series, audio.Id, cancellationToken).ConfigureAwait(false);
-            }
+            await EnsureAudioItemAsync(series, tvdbId, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -319,11 +315,7 @@ public class ThemeManager
                 return;
             }
 
-            var audio = await EnsureAudioItemAsync(series, tvdbId, cancellationToken).ConfigureAwait(false);
-            if (audio is not null)
-            {
-                await EnsureLinkedAsync(series, audio.Id, cancellationToken).ConfigureAwait(false);
-            }
+            await EnsureAudioItemAsync(series, tvdbId, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -331,7 +323,7 @@ public class ThemeManager
         }
     }
 
-    private async Task<Audio?> EnsureAudioItemAsync(Series series, long tvdbId, CancellationToken cancellationToken)
+    private async Task<Audio> EnsureAudioItemAsync(Series series, long tvdbId, CancellationToken cancellationToken)
     {
         var (audio, isNew) = GetOrBuildAudioItem(series, tvdbId);
 
@@ -377,10 +369,11 @@ public class ThemeManager
 
     private async Task EnsureExistingAudioLinkedAsync(Audio existing, Series series, CancellationToken cancellationToken)
     {
-        if (existing.OwnerId != series.Id || existing.ExtraType != ExtraType.ThemeSong)
+        if (existing.OwnerId != series.Id || existing.ExtraType != ExtraType.ThemeSong || existing.ParentId != Guid.Empty)
         {
             existing.OwnerId = series.Id;
             existing.ExtraType = ExtraType.ThemeSong;
+            existing.ParentId = Guid.Empty;
             await _libraryManager
                 .UpdateItemAsync(existing, null!, ItemUpdateType.MetadataEdit, cancellationToken)
                 .ConfigureAwait(false);
@@ -409,26 +402,13 @@ public class ThemeManager
         _logger.LogInformation("Registered theme song {Name}", audio.Name);
     }
 
-    private async Task EnsureLinkedAsync(Series series, Guid audioId, CancellationToken cancellationToken)
-    {
-        var extraIds = series.ExtraIds ?? [];
-        if (extraIds.Contains(audioId))
-        {
-            return;
-        }
-
-        series.ExtraIds = [.. extraIds, audioId];
-        await _libraryManager
-            .UpdateItemAsync(series, series.GetParent(), ItemUpdateType.MetadataEdit, cancellationToken)
-            .ConfigureAwait(false);
-        _logger.LogDebug("Linked theme song to series {Name}", series.Name);
-    }
-
     private void DeleteThemeItem(long tvdbId)
     {
         var path = _cache.GetThemePath(tvdbId);
         var id = _libraryManager.GetNewItemId(path, typeof(Audio));
-        if (_libraryManager.GetItemById(id) is Audio audio)
+        if (_libraryManager.GetItemById(id) is Audio audio
+            && string.Equals(audio.Path, path, StringComparison.Ordinal)
+            && audio.ExtraType == ExtraType.ThemeSong)
         {
             try
             {
@@ -449,7 +429,7 @@ public class ThemeManager
     /// <param name="progress">Progress reporter (0-100).</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task representing the reset.</returns>
-    public async Task ResetAllAsync(IProgress<double>? progress, CancellationToken cancellationToken)
+    public Task ResetAllAsync(IProgress<double>? progress, CancellationToken cancellationToken)
     {
         var allSeries = GetAllSeries();
         var completed = 0;
@@ -460,7 +440,7 @@ public class ThemeManager
             {
                 if (TryGetTvdbId(series, out var tvdbId))
                 {
-                    await UnlinkThemeAsync(series, tvdbId, cancellationToken).ConfigureAwait(false);
+                    DeleteThemeItem(tvdbId);
                 }
             }
             catch (OperationCanceledException)
@@ -484,25 +464,10 @@ public class ThemeManager
             DeleteThemeItem(tvdbId);
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         _cache.ClearAll();
         progress?.Report(100);
-    }
-
-    private async Task UnlinkThemeAsync(Series series, long tvdbId, CancellationToken cancellationToken)
-    {
-        var path = _cache.GetThemePath(tvdbId);
-        var audioId = _libraryManager.GetNewItemId(path, typeof(Audio));
-        var extraIds = series.ExtraIds ?? [];
-        if (!extraIds.Contains(audioId))
-        {
-            return;
-        }
-
-        series.ExtraIds = extraIds.Where(id => id != audioId).ToArray();
-        await _libraryManager
-            .UpdateItemAsync(series, series.GetParent(), ItemUpdateType.MetadataEdit, cancellationToken)
-            .ConfigureAwait(false);
-        _logger.LogDebug("Unlinked theme song from series {Name}", series.Name);
+        return Task.CompletedTask;
     }
 
     private void CleanOrphans(HashSet<long> activeTvdbIds)

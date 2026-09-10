@@ -12,7 +12,7 @@ namespace Jellyfin.Plugin.ThemeSongs.Services;
 /// <summary>
 /// Keeps themes in sync with library changes:
 /// downloads a theme when a series is added, repairs the theme-song link when a
-/// metadata refresh rewrites a series' extras, and cleans up on removal.
+/// metadata refresh removes a cached theme record, and cleans up on removal.
 /// </summary>
 public sealed class ThemeSongsEventListener : IHostedService, IDisposable
 {
@@ -84,8 +84,8 @@ public sealed class ThemeSongsEventListener : IHostedService, IDisposable
     {
         if (e.Item is Series series)
         {
-            // A metadata refresh rewrites ExtraIds from the filesystem, dropping
-            // our injected theme song; put the link back when that happens.
+            // Jellyfin 12 deletes extras absent from the media directory during
+            // refresh. Restore the cached audio record and its ownership.
             RunInBackground(() => _themeManager.RepairLinkAsync(series, _cts.Token), series.Name);
         }
     }

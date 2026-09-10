@@ -1,9 +1,9 @@
 # Jellyfin Theme Songs Plugin
 
-<a href="https://github.com/SalGnt/jellyfin-plugin-theme-songs">
+<a href="https://github.com/SalGnt/jellyfin-plugin-themesongs">
 <img alt="MIT License" src="https://img.shields.io/github/license/SalGnt/jellyfin-plugin-themesongs.svg"/>
 </a>
-<a href="https://github.com/SalGnt/jellyfin-plugin-theme-songs/releases">
+<a href="https://github.com/SalGnt/jellyfin-plugin-themesongs/releases">
 <img alt="Current Release" src="https://img.shields.io/github/release/SalGnt/jellyfin-plugin-themesongs.svg"/>
 </a>
 
@@ -22,25 +22,42 @@ Themes are downloaded once per show (keyed by TheTVDB id) and cached in the serv
 
 ## Configuration
 
-| Setting | Default | Description |
-| --- | --- | --- |
-| Theme URL template | `-` | `{tvdbId}` is replaced with the numeric TheTVDB id. |
-| Revalidate cached themes every (days) | `30` | Conditional re-check of cached themes; `0` disables all re-fetching. |
-| Retry missing themes after (days) | `7` | Backoff before retrying a 404'd series. |
-| Maximum concurrent downloads | `4` | Parallelism of the sync task (clamped to 1–8). |
-| Delete cached theme when a series is removed | `true` | Cleanup on library removal. |
-| Delete orphaned cached themes during sync | `true` | Removes themes with no matching series. |
+| Setting                                      | Default | Description                                                          |
+| -------------------------------------------- | ------- | -------------------------------------------------------------------- |
+| Theme URL template                           | `-`     | `{tvdbId}` is replaced with the numeric TheTVDB id.                  |
+| Revalidate cached themes every (days)        | `30`    | Conditional re-check of cached themes; `0` disables all re-fetching. |
+| Retry missing themes after (days)            | `7`     | Backoff before retrying a 404'd series.                              |
+| Maximum concurrent downloads                 | `4`     | Parallelism of the sync task (clamped to 1–8).                       |
+| Delete cached theme when a series is removed | `true`  | Cleanup on library removal.                                          |
+| Delete orphaned cached themes during sync    | `true`  | Removes themes with no matching series.                              |
 
 ## Build
 
-1. To build this plugin you will need the [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0).
+1. To build this plugin you will need the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0).
 
 2. Build the plugin with the following command:
+
    ```
    dotnet build -c Release
    ```
 
-3. Place the built DLL (`Jellyfin.Plugin.ThemeSongs/bin/Release/net9.0/Jellyfin.Plugin.ThemeSongs.dll`) in the `plugins/ThemeSongs` folder (you might need to create it) of your Jellyfin install, then restart Jellyfin.
+3. Place the built DLL (`Jellyfin.Plugin.ThemeSongs/bin/Release/net10.0/Jellyfin.Plugin.ThemeSongs.dll`) in the `plugins/ThemeSongs` folder (you might need to create it) of your Jellyfin install, then restart Jellyfin.
+
+## Verification
+
+Build with warnings treated as errors:
+
+```sh
+dotnet build -c Release -warnaserror
+```
+
+Run the integration smoke test against an extracted Jellyfin **12.0** server and an installed `ffmpeg`:
+
+```sh
+python3 tests/smoke-jellyfin12.py --server /path/to/jellyfin
+```
+
+The test starts a disposable server and local HTTP theme fixture on temporary ports. It checks plugin loading, sync, both theme endpoints, audio streaming, metadata refresh, a full library scan, restart, reset, and series-removal cleanup. It retains temporary data and logs at the printed path for inspection. It never connects to an existing server. Client autoplay still needs a manual check with “Play theme songs” enabled.
 
 ## Releasing
 
