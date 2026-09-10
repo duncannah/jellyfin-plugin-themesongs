@@ -14,6 +14,14 @@
                 "sourceUrl": "https://github.com/SalGnt/jellyfin-plugin-themesongs/releases/download/v1/theme-songs_1.0.0.0.zip",
                 "checksum": "199c4fcedbed31520724d8bb644e8bfd",
                 "timestamp": "2026-07-15T19:47:08Z"
+            },
+            {
+                "version": "12.0.0.0",
+                "changelog": "Migrated to Jellyfin 12.0 and .NET 10.",
+                "targetAbi": "12.0.0.0",
+                "sourceUrl": "https://github.com/SalGnt/jellyfin-plugin-themesongs/releases/download/v12/theme-songs_12.0.0.0.zip",
+                "checksum": "74258bd7be3cd11cc060daa1a5b682a1",
+                "timestamp": "2026-09-10T17:23:53Z"
             }
         ]
     }
