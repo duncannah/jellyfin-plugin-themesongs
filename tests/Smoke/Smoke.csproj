@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Jellyfin.Plugin.ThemeSongs</AssemblyName>
+    <RootNamespace>Jellyfin.Plugin.ThemeSongs</RootNamespace>
+    <Version>12.1.0.0</Version>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PluginDir>../../Jellyfin.Plugin.ThemeSongs</PluginDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Jellyfin.Controller" Version="12.0.0" ExcludeAssets="runtime" />
+    <PackageReference Include="Jellyfin.Model" Version="12.0.0" ExcludeAssets="runtime" />
+    <Compile Include="$(PluginDir)/**/*.cs" Exclude="$(PluginDir)/obj/**;$(PluginDir)/bin/**;$(PluginDir)/PluginServiceRegistrator.cs" />
+    <EmbeddedResource Include="$(PluginDir)/Configuration/configPage.html" Link="Configuration/configPage.html" />
+  </ItemGroup>
+</Project>

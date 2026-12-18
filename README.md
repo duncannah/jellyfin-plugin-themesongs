@@ -1,35 +1,64 @@
 # Jellyfin Theme Songs Plugin
 
-<a href="https://github.com/SalGnt/jellyfin-plugin-themesongs">
-<img alt="MIT License" src="https://img.shields.io/github/license/SalGnt/jellyfin-plugin-themesongs.svg"/>
-</a>
-<a href="https://github.com/SalGnt/jellyfin-plugin-themesongs/releases">
-<img alt="Current Release" src="https://img.shields.io/github/release/SalGnt/jellyfin-plugin-themesongs.svg"/>
-</a>
-
-## About
-
-Fetches TV show theme songs from a configurable remote theme service and registers them as native Jellyfin [theme media](https://jellyfin.org/docs/general/server/media/movies#theme-media), so they play automatically when browsing to a show.
-
-Themes are downloaded once per show (keyed by TheTVDB id) and cached in the server's data directory rather than the media library, so playback works offline, doesn't touch media shares, and never spins up a media disk just to browse the library.
+This fork of [SalGnt’s Theme Songs plugin](https://github.com/SalGnt/jellyfin-plugin-themesongs) targets Jellyfin 12.0 and .NET 10.
+It downloads TV themes for Jellyfin’s native theme player.
 
 ## Installation
 
-1. In **Dashboard → Plugins → Repositories**, add a manifest URL pointing to this plugin's `manifest.json` (see [Releasing](#releasing) for how to host one), then install **Theme Songs** from the catalog like any other plugin. Alternatively, copy `Jellyfin.Plugin.ThemeSongs.dll` directly into `<jellyfin config>/plugins/ThemeSongs/` and restart Jellyfin.
-2. In **Dashboard → Plugins → Theme Songs**, set the theme URL template for your theme service.
-3. Make sure your series have TheTVDB ids and that **"Play theme songs"** is enabled in the client's **Display settings**.
-4. Optionally run the **Sync TV theme songs** task from **Dashboard → Scheduled Tasks** to fetch everything immediately.
+1. In Dashboard → Plugins → Repositories, add this repository URL.
 
-## Configuration
+   ```text
+   https://raw.githubusercontent.com/duncannah/jellyfin-plugin-themesongs/main/manifest.json
+   ```
 
-| Setting                                      | Default | Description                                                          |
-| -------------------------------------------- | ------- | -------------------------------------------------------------------- |
-| Theme URL template                           | `-`     | `{tvdbId}` is replaced with the numeric TheTVDB id.                  |
-| Revalidate cached themes every (days)        | `30`    | Conditional re-check of cached themes; `0` disables all re-fetching. |
-| Retry missing themes after (days)            | `7`     | Backoff before retrying a 404'd series.                              |
-| Maximum concurrent downloads                 | `4`     | Parallelism of the sync task (clamped to 1–8).                       |
-| Delete cached theme when a series is removed | `true`  | Cleanup on library removal.                                          |
-| Delete orphaned cached themes during sync    | `true`  | Removes themes with no matching series.                              |
+2. In the plugin catalog, install Theme Songs by `duncannah`.
+3. Restart Jellyfin.
+4. Open Dashboard → Plugins → Theme Songs.
+5. Enter your Plex token and select a storage location. Save the configuration.
+6. Run Dashboard → Scheduled Tasks → Sync TV theme songs.
+7. For media library storage, scan the library after the sync.
+8. Enable “Play theme songs” in the client’s display settings.
+
+This fork shares the upstream plugin ID. If you switch from SalGnt’s release, remove the upstream repository from Jellyfin first.
+After the update, enter a Plex token to resume downloads. The plugin ignores any previous URL template.
+
+## Plex metadata API
+
+Enter your Plex authentication token. The field masks the token on screen.
+Jellyfin stores it in the plugin configuration. Restrict access to that file and its backups.
+
+The plugin sends the token only to `metadata.provider.plex.tv`. It tries the TMDB ID first.
+If no theme matches, it tries the IMDb ID. It uses TVDB IDs only to recover old cache entries.
+The plugin never searches by title or queries other services for missing IDs.
+You need no Plex server, metadata plugin, or separate metadata API key.
+
+The plugin downloads the audio from the signed Plex URL. It accepts HTTPS downloads on Plex subdomains of `plex.tv` and `plexapp.com`.
+It saves audio and discards the URL. Authentication errors, rate limits and temporary failures do not count as missing themes.
+A rate limit pauses requests until the next eligible sync. The plugin honors `Retry-After` and defaults to one minute for HTTP 429.
+
+## Storage
+
+Jellyfin data directory is the default. The plugin stores audio in `data/themesongs/` and registers it as a native theme.
+This works with read-only media. Each Jellyfin series ID owns its own cache entry, even if two series share an external ID.
+The plugin reuses tracked TVDB files when a series still has the matching ID.
+
+Media library directory saves `theme.mp3` in the series folder that Jellyfin supplies.
+Jellyfin discovers the file during a library scan. The server needs write access to that folder.
+If the write fails, the plugin logs the error and continues with other series.
+
+Local themes take priority, including audio in `theme-music/`. Switching modes keeps existing files and uses the selected location for new downloads.
+Reset removes tracked data files and their registrations. It leaves library files alone.
+To replace cached themes with library copies, select media library storage, run reset, then sync and scan.
+
+## Cache and sync configuration
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| Revalidate cached themes every (days) | 30 | Use conditional requests for data files when possible. Set to 0 to disable refresh. |
+| Retry missing themes after (days) | 7 | Wait after a confirmed miss. A TMDB or IMDb ID change allows a new lookup. |
+| Maximum concurrent downloads | 4 | Run 1 to 8 downloads at a time during sync. |
+| Delete cached theme when a series is removed | true | Remove the data file for that series. |
+| Delete orphaned cached themes during sync | true | Remove tracked data files after two consecutive syncs without the series. |
 
 ## Build
 
@@ -45,19 +74,23 @@ Themes are downloaded once per show (keyed by TheTVDB id) and cached in the serv
 
 ## Verification
 
-Build with warnings treated as errors:
+Build with warnings as errors. Run the provider tests with simulated Plex responses. These tests need no token.
 
 ```sh
 dotnet build -c Release -warnaserror
+dotnet run -c Release --project tests/ProviderTests.csproj
 ```
 
-Run the integration smoke test against an extracted Jellyfin **12.0** server and an installed `ffmpeg`:
+Build the test plugin separately. It replaces the Plex HTTP client transport with simulated responses. Use the Release DLL from the main project for installation.
+
+Run the smoke test with an extracted Jellyfin 12.0 server and an installed `ffmpeg`.
 
 ```sh
+dotnet build -c Release tests/Smoke/Smoke.csproj
 python3 tests/smoke-jellyfin12.py --server /path/to/jellyfin
 ```
 
-The test starts a disposable server and local HTTP theme fixture on temporary ports. It checks plugin loading, sync, both theme endpoints, audio streaming, metadata refresh, a full library scan, restart, reset, and series-removal cleanup. It retains temporary data and logs at the printed path for inspection. It never connects to an existing server. Client autoplay still needs a manual check with “Play theme songs” enabled.
+The test starts a disposable server on a temporary port. It tests both storage modes, read-only media, missing themes, temporary failures, playback, refresh, restart and cleanup. Run it as a non-root user. It retains temporary data and logs at the printed path for inspection. It never connects to an existing server. Client autoplay still needs a manual check with “Play theme songs” enabled.
 
 ## Releasing
 

@@ -4,6 +4,7 @@ import argparse
 import functools
 import http.server
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -41,7 +42,7 @@ def eventually(action, description, timeout=120):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', type=Path, required=True, help='Path to the Jellyfin 12 executable')
-    parser.add_argument('--plugin', type=Path, default=Path('Jellyfin.Plugin.ThemeSongs/bin/Release/net10.0/Jellyfin.Plugin.ThemeSongs.dll'))
+    parser.add_argument('--plugin', type=Path, default=Path('tests/Smoke/bin/Release/net10.0/Jellyfin.Plugin.ThemeSongs.dll'))
     parser.add_argument('--upgrade-from', type=Path, help='Optional Jellyfin 10.11 executable for an upgrade test')
     parser.add_argument('--legacy-plugin', type=Path, help='10.11 plugin DLL; required with --upgrade-from')
     parser.add_argument('--ffmpeg', default=shutil.which('ffmpeg'))
@@ -76,7 +77,7 @@ def main():
             str(active_server.resolve()), '--nowebclient', '--datadir', str(root / 'data'),
             '--configdir', str(root / 'config'), '--cachedir', str(root / 'cache'),
             '--logdir', str(root / 'logs'), '--ffmpeg', args.ffmpeg,
-        ], stdout=log, stderr=subprocess.STDOUT)
+        ], env=dict(os.environ, THEME_FIXTURE=str(fixture)), stdout=log, stderr=subprocess.STDOUT)
         eventually(lambda: api('System/Info/Public').get('Version'), 'server startup')
 
     def stop():
@@ -119,14 +120,22 @@ def main():
                         '-i', 'sine=frequency=440:duration=2', str(fixture / '12345.mp3')], check=True)
         series_path = root / 'media/Smoke Series'
         series_path.mkdir(parents=True)
+        legacy_id = '<uniqueid type="tvdb">12345</uniqueid>' if args.upgrade_from else ''
         (series_path / 'tvshow.nfo').write_text(
-            '<tvshow><title>Smoke Series</title><uniqueid type="tvdb" default="true">12345</uniqueid></tvshow>')
+            '<tvshow><title>Smoke Series</title><uniqueid type="tmdb" default="true">12345</uniqueid>'
+            + legacy_id + '</tvshow>')
         episode = series_path / 'Smoke Series S01E01.mp4'
         subprocess.run([args.ffmpeg, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
                         '-i', 'color=c=black:s=160x90:d=1', '-c:v', 'mpeg4', str(episode)], check=True)
-        fixture_server = http.server.ThreadingHTTPServer(('127.0.0.1', 0),
-            functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(fixture)))
-        threading.Thread(target=fixture_server.serve_forever, daemon=True).start()
+        series_path.chmod(0o555)
+        status = fixture / 'status'
+        status.write_text('200')
+        requests = fixture / 'requests'
+        if args.upgrade_from:
+            # Only the unmodified 10.11 plugin needs a local web server.
+            fixture_server = http.server.ThreadingHTTPServer(('127.0.0.1', 0),
+                functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(fixture)))
+            threading.Thread(target=fixture_server.serve_forever, daemon=True).start()
         start()
         info = api('System/Info/Public')
         assert info['Version'].startswith('10.11.' if args.upgrade_from else '12.'), info['Version']
@@ -140,15 +149,26 @@ def main():
         plugins = api('Plugins')
         assert any(uuid.UUID(p['Id']) == uuid.UUID(PLUGIN_ID) and p['Status'] == 'Active' for p in plugins), plugins
         config = api(f'Plugins/{PLUGIN_ID}/Configuration')
-        config.update(ThemeUrlTemplate=f'http://127.0.0.1:{fixture_server.server_port}/{{tvdbId}}.mp3', RefreshIntervalDays=0)
+        config.update(RefreshIntervalDays=0)
+        if args.upgrade_from:
+            config.update(ThemeUrlTemplate=f'http://127.0.0.1:{fixture_server.server_port}/{{tvdbId}}.mp3')
+        else:
+            assert config['Storage'] == 'DataDirectory'
+            assert 'Provider' not in config and 'ThemeUrlTemplate' not in config
+            config.update(PlexToken='fixture-token')
         api(f'Plugins/{PLUGIN_ID}/Configuration', 'POST', config)
         api('Library/VirtualFolders?name=Smoke&collectionType=tvshows&refreshLibrary=false', 'POST', {
             'LibraryOptions': {'PathInfos': [{'Path': str(root / 'media')}],
+                               'TypeOptions': [{'Type': kind, 'MetadataFetchers': [], 'ImageFetchers': []}
+                                               for kind in ('Series', 'Season', 'Episode')],
                                'EnableRealtimeMonitor': False, 'EnableInternetProviders': False,
                                'SaveLocalMetadata': False, 'EnableAutomaticSeriesGrouping': False}})
         run_task('RefreshLibrary')
         series = eventually(lambda: api('Items?Recursive=true&IncludeItemTypes=Series')['Items'], 'series scan')[0]
         series_id = series['Id']
+        if not args.upgrade_from:
+            ids = api(f'Items?Ids={series_id}&Fields=ProviderIds')['Items'][0]['ProviderIds']
+            assert ids['Tmdb'] == '12345' and 'Tvdb' not in ids and 'Imdb' not in ids, ids
         run_task('ThemeSongsSync')
 
         def theme():
@@ -163,7 +183,11 @@ def main():
         streamed = api(f'Audio/{audio_id}/stream?static=true', raw=True)
         assert streamed == (fixture / '12345.mp3').read_bytes(), 'Stream differs from downloaded theme'
         print('PASS: sync, ThemeSongs/ThemeMedia endpoints, and audio streaming', flush=True)
-        cached_file = next((root / 'data').rglob('12345.mp3'))
+        assert not (series_path / 'theme.mp3').exists()
+        filename = '12345.mp3' if args.upgrade_from else uuid.UUID(series_id).hex + '.mp3'
+        cached_file = next((root / 'data').rglob(filename))
+        unrelated = cached_file.parent / '9999.mp3'
+        unrelated.write_bytes(b'keep')
         cached_mtime = cached_file.stat().st_mtime_ns
         if args.upgrade_from:
             stop()
@@ -178,12 +202,12 @@ def main():
             assert cached_file.stat().st_mtime_ns == cached_mtime, 'Upgrade downloaded a fresh theme'
             print('PASS: upgrade from Jellyfin 10.11 preserves registration and cached MP3', flush=True)
 
-        def last_refreshed():
-            return api(f'Items?Ids={series_id}&Fields=DateLastRefreshed')['Items'][0]['DateLastRefreshed']
+        def registrations():
+            return (root / 'server.log').read_text().count('Registered theme song ')
 
-        refresh_before = last_refreshed()
+        before = registrations()
         api(f'Items/{series_id}/Refresh?Recursive=true&MetadataRefreshMode=FullRefresh&ImageRefreshMode=None&ReplaceAllMetadata=true', 'POST')
-        eventually(lambda: last_refreshed() != refresh_before, 'individual metadata refresh completion')
+        eventually(lambda: registrations() > before, 'individual metadata refresh completion')
         assert eventually(theme, 'repair after individual metadata refresh')['Id'] == audio_id
         print('PASS: individual metadata refresh repairs the theme', flush=True)
         run_task('RefreshLibrary')
@@ -197,15 +221,50 @@ def main():
         run_task('ThemeSongsSync')
         assert cached_file.stat().st_mtime_ns == cached_mtime, 'Restart downloaded a fresh theme'
         print('PASS: restart and cached playback', flush=True)
+        config = api(f'Plugins/{PLUGIN_ID}/Configuration')
+        config.update(Storage='MediaLibrary', PlexToken='fixture-token')
+        api(f'Plugins/{PLUGIN_ID}/Configuration', 'POST', config)
+        run_task('ThemeSongsSync')
+        assert cached_file.exists() and not (series_path / 'theme.mp3').exists()
+        assert theme()['Id'] == audio_id
         run_task('ThemeSongsReset')
         assert api(f'Items/{series_id}/ThemeSongs')['Items'] == []
-        assert not list((root / 'data').rglob('12345.mp3')), 'Reset left cached theme'
+        assert not cached_file.exists() and unrelated.read_bytes() == b'keep', 'Reset left cached theme'
         assert episode.exists(), 'Reset deleted source media'
         print('PASS: reset removes registration/cache and preserves source media', flush=True)
         run_task('ThemeSongsSync')
+        local = series_path / 'theme.mp3'
+        assert not local.exists(), 'Write to read-only folder succeeded'
+        series_path.chmod(0o755)
+        for code, expected in [('401', 2), ('503', 2), ('404', 1)]:
+            status.write_text(code)
+            run_task('ThemeSongsSync')
+            run_task('ThemeSongsSync')
+            assert requests.read_text().splitlines().count(code) == expected
+            assert not local.exists()
+        run_task('ThemeSongsReset')
+        status.write_text('200')
+        run_task('ThemeSongsSync')
+        assert local.read_bytes() == streamed
+        local.write_bytes(streamed + b'user')
+        before = requests.read_text()
+        run_task('ThemeSongsSync')
+        assert requests.read_text() == before and local.read_bytes() == streamed + b'user'
+        config.update(Storage='DataDirectory')
+        api(f'Plugins/{PLUGIN_ID}/Configuration', 'POST', config)
+        run_task('RefreshLibrary')
+        run_task('ThemeSongsSync')
+        eventually(theme, 'native discovery')
+        run_task('ThemeSongsReset')
+        assert local.read_bytes() == streamed + b'user' and not cached_file.exists()
+        assert unrelated.read_bytes() == b'keep'
+        print('PASS: read-only library, mode switches, native discovery and preservation', flush=True)
+        local.unlink()
+        run_task('RefreshLibrary')
+        run_task('ThemeSongsSync')
         eventually(theme, 'sync after reset')
-        # An ungrouped second series with the same TVDB ID must have its own
-        # registration. Removing either owner must preserve the shared file.
+        # An ungrouped second series with the same external ID must have its own
+        # registration. Removing either owner must preserve the other file.
         duplicate_path = root / 'media/Smoke Series Copy'
         duplicate_path.mkdir()
         shutil.copy2(series_path / 'tvshow.nfo', duplicate_path / 'tvshow.nfo')
@@ -224,11 +283,13 @@ def main():
         api(f'Items/{duplicate_id}', 'DELETE')
         assert eventually(theme, 'original theme after duplicate removal')['Id'] == original_audio['Id']
         assert api(f'Audio/{original_audio["Id"]}/stream?static=true', raw=True) == streamed
-        print('PASS: duplicate TVDB owners have independent registrations and safe shared-cache cleanup', flush=True)
+        print('PASS: independent registrations and cleanup for duplicate external IDs', flush=True)
         api(f'Items/{series_id}', 'DELETE')
-        eventually(lambda: not list((root / 'data').rglob('12345.mp3')), 'cache cleanup after series removal')
+        eventually(lambda: not cached_file.exists(), 'cache cleanup after series removal')
         print('PASS: resync and series-removal cleanup', flush=True)
     finally:
+        if 'series_path' in locals() and series_path.exists():
+            series_path.chmod(0o755)
         stop()
         if fixture_server:
             fixture_server.shutdown()

@@ -1,190 +1,126 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
 using MediaBrowser.Controller;
-using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.ThemeSongs.Services;
 
-/// <summary>
-/// Manages the on-disk theme cache and its persisted download state.
-/// Files live under the server data directory (typically on the system/config
-/// disk), never inside the media libraries.
-/// </summary>
 public class ThemeCache
 {
-    private readonly ILogger<ThemeCache> _logger;
-    private readonly string _stateFilePath;
-    private readonly object _saveLock = new();
-    private ConcurrentDictionary<long, ThemeState>? _state;
+    private readonly string _directory;
+    private readonly string _stateFile;
+    private readonly Lazy<Dictionary<string, ThemeState>> _entries;
 
-    /// <summary>
-    /// Initializes a new instance of the <see cref="ThemeCache"/> class.
-    /// </summary>
-    /// <param name="applicationPaths">Instance of the <see cref="IServerApplicationPaths"/> interface.</param>
-    /// <param name="logger">Instance of the <see cref="ILogger{ThemeCache}"/> interface.</param>
-    public ThemeCache(IServerApplicationPaths applicationPaths, ILogger<ThemeCache> logger)
+    public ThemeCache(IServerApplicationPaths paths)
+        : this(Path.Combine(paths.DataPath, "themesongs"))
     {
-        _logger = logger;
-        CacheDirectory = Path.Combine(applicationPaths.DataPath, "themesongs");
-        _stateFilePath = Path.Combine(CacheDirectory, "state.json");
     }
 
-    /// <summary>
-    /// Gets the directory holding the cached theme files.
-    /// </summary>
-    public string CacheDirectory { get; }
-
-    /// <summary>
-    /// Gets the cache file path for a series theme.
-    /// </summary>
-    /// <param name="tvdbId">The numeric TheTVDB id of the series.</param>
-    /// <returns>The absolute path of the cached theme file.</returns>
-    public string GetThemePath(long tvdbId)
-        => Path.Combine(CacheDirectory, tvdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".mp3");
-
-    /// <summary>
-    /// Gets a value indicating whether a theme is cached for the given series.
-    /// </summary>
-    /// <param name="tvdbId">The numeric TheTVDB id of the series.</param>
-    /// <returns><c>true</c> if a cached file exists.</returns>
-    public bool HasTheme(long tvdbId) => File.Exists(GetThemePath(tvdbId));
-
-    /// <summary>
-    /// Gets the persisted state for a series, creating it if missing.
-    /// </summary>
-    /// <param name="tvdbId">The numeric TheTVDB id of the series.</param>
-    /// <returns>The state entry.</returns>
-    public ThemeState GetState(long tvdbId)
-        => LoadState().GetOrAdd(tvdbId, static _ => new ThemeState());
-
-    /// <summary>
-    /// Removes a cached theme file and its state entry.
-    /// </summary>
-    /// <param name="tvdbId">The numeric TheTVDB id of the series.</param>
-    public void Remove(long tvdbId)
+    internal ThemeCache(string directory)
     {
-        LoadState().TryRemove(tvdbId, out _);
-        var path = GetThemePath(tvdbId);
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-                _logger.LogInformation("Deleted cached theme {Path}", path);
-            }
-        }
-        catch (IOException ex)
-        {
-            _logger.LogWarning(ex, "Unable to delete cached theme {Path}", path);
-        }
+        _directory = directory;
+        _stateFile = Path.Combine(_directory, "state.json");
+        _entries = new(LoadState);
     }
 
-    /// <summary>
-    /// Enumerates the tvdb ids of all cached theme files.
-    /// </summary>
-    /// <returns>The cached ids.</returns>
-    public IEnumerable<long> GetCachedIds()
+    // Only the manager changes the index, before or after its parallel download pass.
+    public IEnumerable<Guid> Owners => _entries.Value.Keys
+        .Where(key => Guid.TryParseExact(key, "N", out _)).Select(Guid.Parse).ToArray();
+
+    public ThemeState GetState(Guid id, string? tvdb = null)
     {
-        if (!Directory.Exists(CacheDirectory))
+        var entries = _entries.Value;
+        var key = id.ToString("N");
+        entries.TryGetValue(key, out var state);
+        // The add event can precede metadata import. Claim a tracked legacy
+        // file when its ID becomes available, retaining the Jellyfin audio ID.
+        if (state?.Managed != true && state?.LegacyId == null
+            && long.TryParse(tvdb, NumberStyles.None, CultureInfo.InvariantCulture, out var legacyId)
+            && legacyId > 0 && entries.Remove(legacyId.ToString(CultureInfo.InvariantCulture), out var legacy)
+            && !legacy.NotFound && legacy.LastChecked.HasValue)
         {
-            return [];
+            legacy.LegacyId = legacyId;
+            legacy.Managed = true;
+            entries[key] = legacy;
+            return legacy;
         }
 
-        return Directory.EnumerateFiles(CacheDirectory, "*.mp3")
-            .Select(f => long.TryParse(Path.GetFileNameWithoutExtension(f), out var id) ? id : -1)
-            .Where(id => id > 0)
-            .ToList();
+        if (state == null) entries[key] = state = new ThemeState();
+        return state;
     }
 
-    /// <summary>
-    /// Ensures the cache directory exists.
-    /// </summary>
-    public void EnsureCacheDirectory() => Directory.CreateDirectory(CacheDirectory);
-
-    /// <summary>
-    /// Deletes the entire cache directory (theme files, temp files and the
-    /// persisted download state) and clears the in-memory state.
-    /// </summary>
-    public void ClearAll()
+    public string GetThemePath(Guid id)
     {
-        LoadState().Clear();
-
-        try
-        {
-            if (Directory.Exists(CacheDirectory))
-            {
-                Directory.Delete(CacheDirectory, recursive: true);
-                _logger.LogInformation("Deleted theme cache directory {Path}", CacheDirectory);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            _logger.LogWarning(ex, "Unable to delete theme cache directory {Path}", CacheDirectory);
-        }
+        var name = GetState(id).LegacyId?.ToString(CultureInfo.InvariantCulture) ?? id.ToString("N");
+        return Path.Combine(_directory, name + ".mp3");
     }
 
-    /// <summary>
-    /// Persists the download state to disk atomically.
-    /// </summary>
+    public void Remove(Guid id)
+    {
+        if (GetState(id).Managed)
+        {
+            File.Delete(GetThemePath(id));
+        }
+
+        _entries.Value.Remove(id.ToString("N"));
+    }
+
+    public void EnsureCacheDirectory() => Directory.CreateDirectory(_directory);
+
     public void SaveState()
     {
-        var state = LoadState();
-        lock (_saveLock)
+        var state = _entries.Value;
+        EnsureCacheDirectory();
+        var tmp = Path.Combine(_directory, Path.GetRandomFileName());
+        using (var stream = File.Open(tmp, FileMode.CreateNew, FileAccess.Write))
         {
-            try
-            {
-                EnsureCacheDirectory();
-                var tmp = _stateFilePath + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true }));
-                File.Move(tmp, _stateFilePath, overwrite: true);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                _logger.LogWarning(ex, "Unable to persist theme state to {Path}", _stateFilePath);
-            }
+            JsonSerializer.Serialize(stream, state);
         }
+
+        File.Move(tmp, _stateFile, overwrite: true);
     }
 
-    private ConcurrentDictionary<long, ThemeState> LoadState()
+    private Dictionary<string, ThemeState> LoadState()
     {
-        if (_state is not null)
+        try
         {
-            return _state;
-        }
-
-        lock (_saveLock)
-        {
-            if (_state is not null)
+            using var stream = File.OpenRead(_stateFile);
+            var entries = JsonSerializer.Deserialize<Dictionary<string, ThemeState>>(stream)
+                ?? throw new InvalidDataException("Empty theme index");
+            var legacyIds = new HashSet<long>();
+            foreach (var (key, entry) in entries)
             {
-                return _state;
-            }
-
-            var state = new ConcurrentDictionary<long, ThemeState>();
-            try
-            {
-                if (File.Exists(_stateFilePath))
+                if (entry == null || entry.LegacyId is <= 0 || (entry.Managed && entry.NotFound))
                 {
-                    var parsed = JsonSerializer.Deserialize<Dictionary<long, ThemeState>>(File.ReadAllText(_stateFilePath));
-                    if (parsed is not null)
+                    throw new InvalidDataException("Invalid theme state");
+                }
+
+                if (!Guid.TryParseExact(key, "N", out _))
+                {
+                    if (!long.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out var oldId)
+                        || oldId <= 0 || entry.LegacyId != null || !legacyIds.Add(oldId))
                     {
-                        foreach (var (key, value) in parsed)
-                        {
-                            state[key] = value;
-                        }
+                        throw new InvalidDataException("Invalid legacy theme ID");
                     }
                 }
-            }
-            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
-            {
-                _logger.LogWarning(ex, "Unable to read theme state from {Path}, starting fresh", _stateFilePath);
+                else if (entry.LegacyId is long legacy && !legacyIds.Add(legacy))
+                {
+                    throw new InvalidDataException("Duplicate legacy theme ID");
+                }
             }
 
-            _state = state;
-            return state;
+            return entries;
+        }
+        catch (FileNotFoundException)
+        {
+            return new();
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return new();
         }
     }
 }

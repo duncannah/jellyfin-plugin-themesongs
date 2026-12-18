@@ -1,204 +1,187 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using MediaBrowser.Common.Net;
+using Jellyfin.Plugin.ThemeSongs.Configuration;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.ThemeSongs.Services;
 
-/// <summary>
-/// Downloads theme files from the configured theme service into the local cache,
-/// using conditional requests and negative caching to keep remote traffic minimal.
-/// </summary>
-public class ThemeDownloader
+public sealed class ThemeDownloader : IDisposable
 {
-    private const long MaxThemeSizeBytes = 64 * 1024 * 1024;
-
-    private readonly IHttpClientFactory _httpClientFactory;
-    private readonly ThemeCache _cache;
+    // Do not install HTTP logging handlers on signed requests. Never forward a
+    // custom authentication header through an automatic redirect.
+    private readonly HttpClient _plex;
     private readonly ILogger<ThemeDownloader> _logger;
+    private readonly object _gate = new();
+    private DateTimeOffset _retryAfter;
 
-    /// <summary>
-    /// Initializes a new instance of the <see cref="ThemeDownloader"/> class.
-    /// </summary>
-    /// <param name="httpClientFactory">Instance of the <see cref="IHttpClientFactory"/> interface.</param>
-    /// <param name="cache">The theme cache.</param>
-    /// <param name="logger">Instance of the <see cref="ILogger{ThemeDownloader}"/> interface.</param>
-    public ThemeDownloader(IHttpClientFactory httpClientFactory, ThemeCache cache, ILogger<ThemeDownloader> logger)
+    public ThemeDownloader(ILogger<ThemeDownloader> logger)
+        : this(logger, new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false })
     {
-        _httpClientFactory = httpClientFactory;
-        _cache = cache;
-        _logger = logger;
     }
 
-    /// <summary>
-    /// Ensures the theme for a series is present in the cache, downloading or
-    /// revalidating it if necessary. Never touches the network when the cached
-    /// copy is fresh or a recent 404 is remembered.
-    /// </summary>
-    /// <param name="tvdbId">The numeric TheTVDB id of the series.</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns><c>true</c> if a cached theme file is available after the call.</returns>
-    public async Task<bool> EnsureThemeAsync(long tvdbId, CancellationToken cancellationToken)
+    internal ThemeDownloader(ILogger<ThemeDownloader> logger, HttpMessageHandler handler)
     {
-        var config = Plugin.Instance!.Configuration;
-        var path = _cache.GetThemePath(tvdbId);
-        var state = _cache.GetState(tvdbId);
-        var hasFile = File.Exists(path);
+        _logger = logger;
+        _plex = new(handler);
+    }
+
+    public void Dispose() => _plex.Dispose();
+
+    internal async Task<bool> EnsureThemeAsync(PluginConfiguration config, ThemeIds ids, string path,
+        ThemeState state, bool hasFile, CancellationToken cancellationToken)
+    {
         var now = DateTimeOffset.UtcNow;
-
-        if (hasFile)
-        {
-            if (config.RefreshIntervalDays <= 0
-                || (state.LastChecked is not null && now - state.LastChecked < TimeSpan.FromDays(config.RefreshIntervalDays)))
-            {
-                return true;
-            }
-        }
-        else if (state.NotFound
-            && state.LastChecked is not null
-            && now - state.LastChecked < TimeSpan.FromDays(Math.Max(1, config.RetryNotFoundDays)))
-        {
+        var source = string.Join('|', ids.PlexGuids());
+        if (source.Length == 0) return hasFile;
+        var age = now - state.LastChecked;
+        if (hasFile && (config.RefreshIntervalDays <= 0 || age?.TotalDays < config.RefreshIntervalDays))
+            return true;
+        if (!hasFile && state.NotFound && state.Source == source && age?.TotalDays < config.RetryNotFoundDays)
             return false;
-        }
 
-        if (!TryBuildUrl(config.ThemeUrlTemplate, tvdbId, out var url))
-        {
-            return hasFile;
-        }
-
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(90));
+        var ct = timeout.Token;
         try
         {
-            return await DownloadAsync(url, path, state, hasFile, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
-        {
-            // Transient failure: keep LastChecked untouched so the next sync retries.
-            _logger.LogWarning(ex, "Failed to download theme for tvdb id {TvdbId} from {Url}", tvdbId, url);
-            return hasFile;
-        }
-    }
-
-    private static bool TryBuildUrl(string template, long tvdbId, out Uri url)
-    {
-        var built = template.Replace(
-            "{tvdbId}",
-            tvdbId.ToString(CultureInfo.InvariantCulture),
-            StringComparison.OrdinalIgnoreCase);
-
-        if (Uri.TryCreate(built, UriKind.Absolute, out var parsed)
-            && (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps))
-        {
-            url = parsed;
-            return true;
-        }
-
-        url = null!;
-        return false;
-    }
-
-    private async Task<bool> DownloadAsync(Uri url, string path, ThemeState state, bool hasFile, CancellationToken cancellationToken)
-    {
-        var client = _httpClientFactory.CreateClient(NamedClient.Default);
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-
-        if (hasFile)
-        {
-            if (!string.IsNullOrEmpty(state.ETag)
-                && EntityTagHeaderValue.TryParse(state.ETag, out var etag))
+            if (string.IsNullOrWhiteSpace(config.PlexToken))
             {
-                request.Headers.IfNoneMatch.Add(etag);
+                _logger.LogWarning("Plex authentication token is missing");
+                return hasFile;
             }
 
-            if (!string.IsNullOrEmpty(state.LastModified)
-                && DateTimeOffset.TryParse(state.LastModified, CultureInfo.InvariantCulture, DateTimeStyles.None, out var lastModified))
+            foreach (var guid in ids.PlexGuids())
             {
-                request.Headers.IfModifiedSince = lastModified;
+                lock (_gate)
+                {
+                    if (DateTimeOffset.UtcNow < _retryAfter) return hasFile;
+                }
+
+                var url = await PlexProvider.FindAsync(_plex, guid, config.PlexToken, ct);
+                if (url != null && await DownloadAsync(url)) return true;
             }
+
+            _logger.LogInformation("No matching Plex theme found for {Ids}", ids);
+            if (!hasFile) state.Source = source;
+            state.LastChecked = now;
+            state.NotFound = !hasFile;
+        }
+        catch (RetryException ex)
+        {
+            lock (_gate)
+            {
+                if (ex.Until > _retryAfter) _retryAfter = ex.Until;
+            }
+
+            _logger.LogWarning("Theme service retry limit ({Status}). Requests paused until {Until}", ex.StatusCode, ex.Until);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            _logger.LogWarning("Invalid or expired Plex authentication token");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Theme request timed out");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or InvalidOperationException
+            or KeyNotFoundException or FormatException or OverflowException)
+        {
+            _logger.LogWarning("Theme request failed ({Type}, HTTP {Status})", ex.GetType().Name, (ex as HttpRequestException)?.StatusCode);
         }
 
-        using var response = await client
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            .ConfigureAwait(false);
+        return hasFile;
 
-        var now = DateTimeOffset.UtcNow;
-
-        if (response.StatusCode == HttpStatusCode.NotModified)
+        async Task<bool> DownloadAsync(Uri url)
         {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            if (hasFile && state.Source == source)
+            {
+                if (EntityTagHeaderValue.TryParse(state.ETag, out var etag))
+                    request.Headers.IfNoneMatch.Add(etag);
+                if (DateTimeOffset.TryParse(state.LastModified, CultureInfo.InvariantCulture, DateTimeStyles.None, out var modified))
+                    request.Headers.IfModifiedSince = modified;
+            }
+
+            using var response = await _plex.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone) return false;
+            if (response.StatusCode != HttpStatusCode.NotModified || !hasFile)
+            {
+                RequireSuccess(response);
+                if (response.Content.Headers.ContentType?.MediaType is "text/html" or "application/json")
+                    throw new HttpRequestException("Invalid audio response");
+
+                await WriteAsync(path, response.Content, hasFile, ct);
+                state.ETag = response.Headers.ETag?.ToString();
+                state.LastModified = response.Content.Headers.LastModified?.ToString("R", CultureInfo.InvariantCulture);
+            }
+
+            state.Source = source;
             state.LastChecked = now;
             state.NotFound = false;
             return true;
         }
+    }
 
-        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
-        {
-            // Keep an already cached copy if the service dropped the theme.
-            state.LastChecked = now;
-            state.NotFound = !hasFile;
-            return hasFile;
-        }
+    private static async Task WriteAsync(string path, HttpContent content, bool replace, CancellationToken ct)
+    {
+        const int maxBytes = 64 * 1024 * 1024;
+        if (content.Headers.ContentLength is 0 or > maxBytes)
+            throw new HttpRequestException("Invalid audio length");
 
-        if (!response.IsSuccessStatusCode)
-        {
-            _logger.LogWarning("Theme service returned {Status} for {Url}", response.StatusCode, url);
-            return hasFile;
-        }
-
-        if (response.Content.Headers.ContentLength is > MaxThemeSizeBytes)
-        {
-            _logger.LogWarning("Theme at {Url} exceeds the size limit, skipping", url);
-            return hasFile;
-        }
-
-        _cache.EnsureCacheDirectory();
-        var tmpPath = path + ".tmp";
+        using var audio = await content.ReadAsStreamAsync(ct);
+        var tmp = Path.Combine(Path.GetDirectoryName(path)!, Path.GetRandomFileName());
+        var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true);
         try
         {
-            var fileOptions = new FileStreamOptions
+            await using (stream)
             {
-                Mode = FileMode.Create,
-                Access = FileAccess.Write,
-                Share = FileShare.None,
-                Options = FileOptions.Asynchronous
-            };
-
-            using (var fileStream = new FileStream(tmpPath, fileOptions))
-            using (var httpStream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
-            {
-                await httpStream.CopyToAsync(fileStream, cancellationToken).ConfigureAwait(false);
-                if (fileStream.Length == 0 || fileStream.Length > MaxThemeSizeBytes)
+                var buffer = new byte[81920];
+                int count;
+                while ((count = await audio.ReadAsync(buffer, ct)) != 0)
                 {
-                    _logger.LogWarning("Theme at {Url} is empty or too large, discarding", url);
-                    return hasFile;
+                    if (stream.Length + count > maxBytes) throw new HttpRequestException("Theme too large");
+                    await stream.WriteAsync(buffer.AsMemory(0, count), ct);
                 }
+
+                if (stream.Length == 0) throw new HttpRequestException("Empty theme");
             }
 
-            File.Move(tmpPath, path, overwrite: true);
+            ct.ThrowIfCancellationRequested();
+            File.Move(tmp, path, overwrite: replace);
         }
-        finally
+        catch
         {
-            if (File.Exists(tmpPath))
-            {
-                try
-                {
-                    File.Delete(tmpPath);
-                }
-                catch (IOException)
-                {
-                }
-            }
+            File.Delete(tmp);
+            throw;
+        }
+    }
+
+    internal static void RequireSuccess(HttpResponseMessage response)
+    {
+        if (response.IsSuccessStatusCode) return;
+        var retry = response.Headers.RetryAfter;
+        if (retry != null || response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            throw new RetryException(response.StatusCode, retry?.Date ?? DateTimeOffset.UtcNow.Add(retry?.Delta ?? TimeSpan.FromMinutes(1)));
         }
 
-        state.ETag = response.Headers.ETag?.ToString();
-        state.LastModified = response.Content.Headers.LastModified?.ToString("R", CultureInfo.InvariantCulture);
-        state.LastChecked = now;
-        state.NotFound = false;
-        _logger.LogInformation("Downloaded theme {Path} from {Url}", path, url);
-        return true;
+        // A signed audio URL can expire independently of the Plex token.
+        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            throw new HttpRequestException("Audio request rejected");
+        response.EnsureSuccessStatusCode();
+    }
+
+    private sealed class RetryException(HttpStatusCode status, DateTimeOffset until)
+        : HttpRequestException("Retry later", null, status)
+    {
+        public DateTimeOffset Until { get; } = until;
     }
 }

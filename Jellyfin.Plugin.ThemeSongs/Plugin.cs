@@ -36,7 +36,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     public override Guid Id => Guid.Parse("511e6f85-5f50-49d0-980b-06ecafcf3596");
 
     /// <inheritdoc />
-    public override string Description => "Fetches TV show theme songs from a theme service URL, caches them in the server data directory and registers them as native Jellyfin theme songs.";
+    public override string Description => "Download TV themes from Plex. Store audio in Jellyfin data or alongside each series.";
 
     /// <inheritdoc />
     public IEnumerable<PluginPageInfo> GetPages()

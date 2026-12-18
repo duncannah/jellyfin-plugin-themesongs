@@ -1,27 +1,19 @@
 [
     {
-        "guid": "511e6f85-5f50-49d0-980b-06ecafcf3596",
         "name": "Theme Songs",
-        "description": "Fetches TV show theme songs from a configurable theme service URL, caches them in the server data directory and registers them as native Jellyfin theme songs, so they play automatically when browsing to a show \u2014 without touching your media folders or spinning up media disks.\n",
-        "overview": "Play TV show theme songs fetched from a remote theme service.",
-        "owner": "SalGnt",
+        "guid": "511e6f85-5f50-49d0-980b-06ecafcf3596",
+        "owner": "duncannah",
+        "overview": "Play TV themes from Plex in Jellyfin",
+        "description": "Download TV themes from Plex. Store audio in Jellyfin data or alongside each series.\n",
         "category": "MoviesAndShows",
         "versions": [
             {
-                "version": "1.0.0.0",
-                "changelog": "Initial Release\n",
-                "targetAbi": "10.11.0.0",
-                "sourceUrl": "https://github.com/SalGnt/jellyfin-plugin-themesongs/releases/download/v1/theme-songs_1.0.0.0.zip",
-                "checksum": "199c4fcedbed31520724d8bb644e8bfd",
-                "timestamp": "2026-07-15T19:47:08Z"
-            },
-            {
-                "version": "12.0.0.0",
-                "changelog": "Migrated to Jellyfin 12.0 and .NET 10.",
+                "version": "12.1.0.0",
+                "changelog": "- Download themes from Plex with a Plex token. No Plex server is needed.\n- Use Jellyfin’s TMDB ID first and IMDb ID second.\n- Keep themes in Jellyfin data by default or save theme.mp3 alongside each series.\n- Preserve existing themes and reuse tracked legacy cache files.",
                 "targetAbi": "12.0.0.0",
-                "sourceUrl": "https://github.com/SalGnt/jellyfin-plugin-themesongs/releases/download/v12/theme-songs_12.0.0.0.zip",
-                "checksum": "74258bd7be3cd11cc060daa1a5b682a1",
-                "timestamp": "2026-09-10T17:23:53Z"
+                "sourceUrl": "https://github.com/duncannah/jellyfin-plugin-themesongs/releases/download/v12.1/theme-songs_12.1.0.0.zip",
+                "checksum": "5383b46f508d6df11462f7e4007df5b4",
+                "timestamp": "2026-12-18T17:22:47Z"
             }
         ]
     }

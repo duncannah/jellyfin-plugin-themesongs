@@ -30,7 +30,7 @@ public class SyncThemesTask : IScheduledTask
     public string Key => "ThemeSongsSync";
 
     /// <inheritdoc />
-    public string Description => "Downloads missing TV show theme songs from the configured theme service and registers them as theme songs.";
+    public string Description => "Downloads missing TV show theme songs from Plex.";
 
     /// <inheritdoc />
     public string Category => "Theme Songs";

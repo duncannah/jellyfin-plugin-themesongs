@@ -7,6 +7,12 @@ namespace Jellyfin.Plugin.ThemeSongs.Services;
 /// </summary>
 public class ThemeState
 {
+    public long? LegacyId { get; set; }
+
+    public bool Managed { get; set; }
+
+    public string? Source { get; set; }
+
     /// <summary>
     /// Gets or sets the ETag returned by the theme service, used for conditional requests.
     /// </summary>

@@ -1,11 +1,12 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
+using Jellyfin.Plugin.ThemeSongs.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Entities.TV;
@@ -29,7 +30,7 @@ public class ThemeManager
     private readonly ThemeCache _cache;
     private readonly ThemeDownloader _downloader;
     private readonly ILogger<ThemeManager> _logger;
-    private readonly ConcurrentDictionary<Guid, byte> _inFlight = new();
+    private readonly SemaphoreSlim _operations = new(1, 1);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ThemeManager"/> class.
@@ -53,206 +54,155 @@ public class ThemeManager
         _logger = logger;
     }
 
-    /// <summary>
-    /// Extracts the numeric TheTVDB id from a series, if present.
-    /// </summary>
-    /// <param name="series">The series.</param>
-    /// <param name="tvdbId">The parsed id.</param>
-    /// <returns><c>true</c> when the series has a valid numeric tvdb id.</returns>
-    public static bool TryGetTvdbId(Series series, out long tvdbId)
+    // Serialize library mutations with reset, repair and removal. Downloads within
+    // a full sync still run concurrently, once per Jellyfin series.
+    private async Task RunAsync(Func<Task> action, CancellationToken ct, bool save = true)
     {
-        tvdbId = 0;
-        var raw = series.GetProviderId(MetadataProvider.Tvdb);
-        return !string.IsNullOrEmpty(raw)
-            && long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out tvdbId)
-            && tvdbId > 0;
-    }
-
-    /// <summary>
-    /// Downloads and links themes for every series in the library.
-    /// </summary>
-    /// <param name="progress">Progress reporter (0-100).</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>A task representing the sync.</returns>
-    public async Task SyncAllAsync(IProgress<double>? progress, CancellationToken cancellationToken)
-    {
-        var config = Plugin.Instance!.Configuration;
-        var allSeries = GetAllSeries();
-        var candidates = new List<(Series Series, long TvdbId)>();
-        foreach (var series in allSeries)
+        await _operations.WaitAsync(ct);
+        try
         {
-            if (TryGetTvdbId(series, out var tvdbId))
-            {
-                candidates.Add((series, tvdbId));
-            }
+            await action();
         }
-
-        _logger.LogInformation("Syncing themes for {Count} series", candidates.Count);
-
-        // Downloads (phase 1) are network-bound and can take far longer than
-        // Jellyfin's library-update batching window (30s by default). Creating
-        // each series' theme song item as soon as its download finished used to
-        // spread item creation across that whole window, so the server flushed
-        // a separate "added to library" notification per theme song instead of
-        // one for the sync. Downloading first and creating library items together
-        // afterwards (phase 2) keeps every creation inside a single batch.
-        var themed = new ConcurrentBag<(Series Series, long TvdbId)>();
-        var completed = 0;
-        using (var semaphore = new SemaphoreSlim(Math.Clamp(config.MaxConcurrentDownloads, 1, 8)))
+        finally
         {
-            var downloadTasks = candidates.Select(async candidate =>
-            {
-                await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    var hasTheme = await _downloader.EnsureThemeAsync(candidate.TvdbId, cancellationToken).ConfigureAwait(false);
-                    if (hasTheme)
-                    {
-                        themed.Add(candidate);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Theme download failed for series {Name}", candidate.Series.Name);
-                }
-                finally
-                {
-                    semaphore.Release();
-                    var done = Interlocked.Increment(ref completed);
-                    progress?.Report(done * 50.0 / Math.Max(1, candidates.Count));
-                }
-            });
-
             try
             {
-                await Task.WhenAll(downloadTasks).ConfigureAwait(false);
-
-                await LinkThemesAsync(themed, progress, cancellationToken).ConfigureAwait(false);
-
-                if (config.CleanOrphanedThemes)
-                {
-                    CleanOrphans(candidates.Select(c => c.TvdbId).ToHashSet());
-                }
+                if (save) _cache.SaveState();
             }
             finally
             {
-                _cache.SaveState();
+                _operations.Release();
             }
+        }
+    }
+
+    public Task SyncAllAsync(IProgress<double>? progress, CancellationToken ct)
+        => RunAsync(() => SyncAsync(GetAllSeries(), progress, true, ct), ct);
+
+    public Task SyncSeriesAsync(Series series, CancellationToken ct)
+        => RunAsync(() => SyncAsync([series], null, false, ct), ct);
+
+    private async Task SyncAsync(List<Series> candidates, IProgress<double>? progress, bool full, CancellationToken ct)
+    {
+        var config = Plugin.Instance!.Configuration;
+        _cache.EnsureCacheDirectory();
+        foreach (var series in candidates)
+        {
+            _cache.GetState(series.Id, ThemeIds.From(series).Tvdb).MissingSince = null;
+        }
+
+        var themed = new ConcurrentBag<Series>();
+        var completed = 0;
+        var options = new ParallelOptions
+        {
+            CancellationToken = ct,
+            MaxDegreeOfParallelism = Math.Clamp(config.MaxConcurrentDownloads, 1, 8)
+        };
+        await Parallel.ForEachAsync(candidates, options, async (series, token) =>
+        {
+            try
+            {
+                if (await PrepareAsync(series, config, token)) themed.Add(series);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                _logger.LogWarning("Permission denied for theme of {Name}", series.Name);
+            }
+            catch (IOException ex)
+            {
+                _logger.LogWarning("Theme I/O failure for {Name} ({Type})", series.Name, ex.GetType().Name);
+            }
+            finally
+            {
+                progress?.Report(Interlocked.Increment(ref completed) * 50.0 / candidates.Count);
+            }
+        });
+
+        await LinkThemesAsync(themed, progress, ct);
+        if (full && config.CleanOrphanedThemes)
+        {
+            CleanOrphans(candidates.Select(s => s.Id).ToHashSet());
         }
 
         progress?.Report(100);
     }
 
-    /// <summary>
-    /// Registers and links theme songs for series whose theme is already
-    /// downloaded. New audio items are created in a single batch so the server
-    /// reports them as one library change instead of one per item.
-    /// </summary>
-    /// <param name="themed">Series with a confirmed cached theme.</param>
-    /// <param name="progress">Progress reporter (0-100), continuing from the 50% mark left by downloads.</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>A task representing the link pass.</returns>
-    private async Task LinkThemesAsync(IReadOnlyCollection<(Series Series, long TvdbId)> themed, IProgress<double>? progress, CancellationToken cancellationToken)
+    private async Task<bool> PrepareAsync(Series series, PluginConfiguration config, CancellationToken ct)
     {
-        var newAudios = new List<(Series Series, Audio Audio)>();
-
-        foreach (var (series, tvdbId) in themed)
+        var state = _cache.GetState(series.Id);
+        var path = _cache.GetThemePath(series.Id);
+        if (HasLocalTheme(series))
         {
-            if (!_inFlight.TryAdd(series.Id, 0))
-            {
-                continue;
-            }
-
-            var (audio, isNew) = GetOrBuildAudioItem(series, tvdbId);
-            if (isNew)
-            {
-                newAudios.Add((series, audio));
-            }
-            else
-            {
-                await EnsureExistingAudioLinkedAsync(audio, series, cancellationToken).ConfigureAwait(false);
-                _inFlight.TryRemove(series.Id, out _);
-            }
+            if (state.Managed) DeleteThemeItem(series.Id);
+            return false;
         }
 
-        try
+        var cached = File.Exists(path);
+        if (cached && !state.Managed)
         {
-            if (newAudios.Count > 0)
-            {
-                _libraryManager.CreateItems(newAudios.Select(x => (BaseItem)x.Audio).ToList(), null, cancellationToken);
-                _logger.LogInformation("Registered {Count} theme songs", newAudios.Count);
-            }
-
-            var completed = 0;
-            foreach (var (series, audio) in newAudios)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                await FinalizeNewAudioItemAsync(audio, cancellationToken).ConfigureAwait(false);
-
-                completed++;
-                progress?.Report(50 + (completed * 50.0 / Math.Max(1, newAudios.Count)));
-            }
+            _logger.LogWarning("Skipping untracked cache file for {Name}", series.Name);
+            return false;
         }
-        finally
+        if (config.Storage == ThemeStorage.MediaLibrary)
         {
-            foreach (var (series, _) in newAudios)
-            {
-                _inFlight.TryRemove(series.Id, out _);
-            }
+            if (cached) return true;
+            if (state.Managed) DeleteThemeItem(series.Id);
+            if (string.IsNullOrEmpty(series.Path) || !Path.IsPathFullyQualified(series.Path)) return false;
+            path = Path.Combine(series.Path, "theme.mp3");
+        }
+
+        var available = await _downloader.EnsureThemeAsync(config, ThemeIds.From(series), path, state, cached, ct);
+        state.Managed = available && config.Storage == ThemeStorage.DataDirectory;
+        return state.Managed;
+    }
+
+    private static bool HasLocalTheme(Series series)
+    {
+        if (string.IsNullOrEmpty(series.Path) || !Path.IsPathFullyQualified(series.Path)) return false;
+        foreach (var entry in Directory.EnumerateFileSystemEntries(series.Path))
+        {
+            if (Path.GetFileNameWithoutExtension(entry).Equals("theme", StringComparison.OrdinalIgnoreCase)
+                && IsAudio(entry)) return true;
+            if (Path.GetFileName(entry).Equals("theme-music", StringComparison.OrdinalIgnoreCase)
+                && Directory.Exists(entry) && Directory.EnumerateFiles(entry).Any(IsAudio)) return true;
+        }
+
+        return false;
+
+        static bool IsAudio(string path) => MediaBrowser.Model.MimeTypes.GetMimeType(path)
+            .StartsWith("audio/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Create new items together to keep Jellyfin library notifications batched.
+    private async Task LinkThemesAsync(IReadOnlyCollection<Series> themed, IProgress<double>? progress, CancellationToken ct)
+    {
+        var newAudios = new List<BaseItem>();
+        foreach (var series in themed)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (audio, isNew) = GetOrBuildAudioItem(series);
+            if (isNew) newAudios.Add(audio);
+            else await EnsureExistingAudioLinkedAsync(audio, series, ct);
+        }
+
+        if (newAudios.Count == 0) return;
+        _libraryManager.CreateItems(newAudios, null, ct);
+        var completed = 0;
+        foreach (Audio audio in newAudios)
+        {
+            await FinalizeNewAudioItemAsync(audio, ct);
+            progress?.Report(50 + (++completed * 50.0 / newAudios.Count));
         }
     }
 
-    /// <summary>
-    /// Ensures a single series has its theme cached and linked. Used for
-    /// event-driven syncs (new series added).
-    /// </summary>
-    /// <param name="series">The series.</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>A task representing the sync.</returns>
-    public async Task SyncSeriesAsync(Series series, CancellationToken cancellationToken)
-    {
-        if (!TryGetTvdbId(series, out var tvdbId))
+    public Task RepairLinkAsync(Series series, CancellationToken ct)
+        => RunAsync(async () =>
         {
-            return;
-        }
-
-        await SyncSeriesAsync(series, tvdbId, cancellationToken).ConfigureAwait(false);
-        _cache.SaveState();
-    }
-
-    /// <summary>
-    /// Restores the cached theme record if a library scan removed it.
-    /// Jellyfin 12 queries extras by OwnerId; no series-side link is needed.
-    /// No network access is required.
-    /// </summary>
-    /// <param name="series">The series.</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>A task representing the repair.</returns>
-    public async Task RepairLinkAsync(Series series, CancellationToken cancellationToken)
-    {
-        if (!TryGetTvdbId(series, out var tvdbId) || !_cache.HasTheme(tvdbId))
-        {
-            return;
-        }
-
-        if (!_inFlight.TryAdd(series.Id, 0))
-        {
-            return;
-        }
-
-        try
-        {
-            await EnsureAudioItemAsync(series, tvdbId, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _inFlight.TryRemove(series.Id, out _);
-        }
-    }
+            if (!_cache.GetState(series.Id, ThemeIds.From(series).Tvdb).Managed
+                || !File.Exists(_cache.GetThemePath(series.Id))) return;
+            if (HasLocalTheme(series)) DeleteThemeItem(series.Id);
+            else await LinkThemesAsync([series], null, ct);
+        }, ct, save: false);
 
     /// <summary>
     /// Repairs theme links for all series, e.g. after a full library scan.
@@ -279,72 +229,21 @@ public class ThemeManager
         }
     }
 
-    /// <summary>
-    /// Removes the theme item (and optionally the cached file) when a series is
-    /// deleted from the library.
-    /// </summary>
-    /// <param name="series">The removed series.</param>
-    public void HandleSeriesRemoved(Series series)
-    {
-        if (!TryGetTvdbId(series, out var tvdbId))
+    public Task HandleSeriesRemovedAsync(Series series, CancellationToken ct)
+        => RunAsync(() =>
         {
-            return;
-        }
-
-        DeleteThemeItem(tvdbId);
-
-        if (Plugin.Instance!.Configuration.CleanupOnSeriesRemoval)
-        {
-            _cache.Remove(tvdbId);
-            _cache.SaveState();
-        }
-    }
-
-    private async Task SyncSeriesAsync(Series series, long tvdbId, CancellationToken cancellationToken)
-    {
-        if (!_inFlight.TryAdd(series.Id, 0))
-        {
-            return;
-        }
-
-        try
-        {
-            var hasTheme = await _downloader.EnsureThemeAsync(tvdbId, cancellationToken).ConfigureAwait(false);
-            if (!hasTheme)
-            {
-                return;
-            }
-
-            await EnsureAudioItemAsync(series, tvdbId, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _inFlight.TryRemove(series.Id, out _);
-        }
-    }
-
-    private async Task<Audio> EnsureAudioItemAsync(Series series, long tvdbId, CancellationToken cancellationToken)
-    {
-        var (audio, isNew) = GetOrBuildAudioItem(series, tvdbId);
-
-        if (!isNew)
-        {
-            await EnsureExistingAudioLinkedAsync(audio, series, cancellationToken).ConfigureAwait(false);
-            return audio;
-        }
-
-        _libraryManager.CreateItem(audio, null);
-        await FinalizeNewAudioItemAsync(audio, cancellationToken).ConfigureAwait(false);
-        return audio;
-    }
+            if (_cache.GetState(series.Id).Managed) DeleteThemeItem(series.Id);
+            if (Plugin.Instance!.Configuration.CleanupOnSeriesRemoval) _cache.Remove(series.Id);
+            return Task.CompletedTask;
+        }, ct);
 
     /// <summary>
     /// Looks up the theme's audio item, or builds (but does not create) a new
     /// one when it doesn't exist yet.
     /// </summary>
-    private (Audio Audio, bool IsNew) GetOrBuildAudioItem(Series series, long tvdbId)
+    private (Audio Audio, bool IsNew) GetOrBuildAudioItem(Series series)
     {
-        var path = _cache.GetThemePath(tvdbId);
+        var path = _cache.GetThemePath(series.Id);
         var id = _libraryManager.GetNewItemId(path, typeof(Audio));
 
         if (_libraryManager.GetItemById(id) is Audio existing)
@@ -402,9 +301,9 @@ public class ThemeManager
         _logger.LogInformation("Registered theme song {Name}", audio.Name);
     }
 
-    private void DeleteThemeItem(long tvdbId)
+    private void DeleteThemeItem(Guid seriesId)
     {
-        var path = _cache.GetThemePath(tvdbId);
+        var path = _cache.GetThemePath(seriesId);
         var id = _libraryManager.GetNewItemId(path, typeof(Audio));
         if (_libraryManager.GetItemById(id) is Audio audio
             && string.Equals(audio.Path, path, StringComparison.Ordinal)
@@ -416,67 +315,35 @@ public class ThemeManager
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to delete theme item for tvdb id {TvdbId}", tvdbId);
+                _logger.LogWarning(ex, "Failed to delete theme item for series {SeriesId}", seriesId);
             }
         }
     }
 
-    /// <summary>
-    /// Undoes everything the plugin has done: unlinks theme songs from every
-    /// series, deletes the theme <see cref="Audio"/> library items, and wipes
-    /// the on-disk cache and state. A subsequent sync starts from scratch.
-    /// </summary>
-    /// <param name="progress">Progress reporter (0-100).</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>A task representing the reset.</returns>
-    public Task ResetAllAsync(IProgress<double>? progress, CancellationToken cancellationToken)
-    {
-        var allSeries = GetAllSeries();
-        var completed = 0;
-        foreach (var series in allSeries)
+    public Task ResetAllAsync(IProgress<double>? progress, CancellationToken ct)
+        => RunAsync(() =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                if (TryGetTvdbId(series, out var tvdbId))
-                {
-                    DeleteThemeItem(tvdbId);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to reset theme for series {Name}", series.Name);
-            }
-            finally
-            {
-                completed++;
-                progress?.Report(completed * 100.0 / Math.Max(1, allSeries.Count));
-            }
-        }
+            foreach (var series in GetAllSeries())
+                _cache.GetState(series.Id, ThemeIds.From(series).Tvdb);
 
-        // Delete any theme items left over from series that no longer exist or lost their tvdb id.
-        foreach (var tvdbId in _cache.GetCachedIds())
-        {
-            DeleteThemeItem(tvdbId);
-        }
+            foreach (var id in _cache.Owners)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (_cache.GetState(id).Managed) DeleteThemeItem(id);
+                _cache.Remove(id);
+            }
 
-        cancellationToken.ThrowIfCancellationRequested();
-        _cache.ClearAll();
-        progress?.Report(100);
-        return Task.CompletedTask;
-    }
+            progress?.Report(100);
+            return Task.CompletedTask;
+        }, ct);
 
-    private void CleanOrphans(HashSet<long> activeTvdbIds)
+    private void CleanOrphans(HashSet<Guid> activeIds)
     {
-        foreach (var cachedId in _cache.GetCachedIds())
+        foreach (var cachedId in _cache.Owners)
         {
             var state = _cache.GetState(cachedId);
 
-            if (activeTvdbIds.Contains(cachedId))
+            if (activeIds.Contains(cachedId))
             {
                 state.MissingSince = null;
                 continue;
@@ -488,12 +355,12 @@ public class ThemeManager
                 // that hasn't finished indexing every series yet. Don't delete on
                 // the first sighting; only act once a second sync confirms it.
                 state.MissingSince = DateTimeOffset.UtcNow;
-                _logger.LogDebug("Theme for tvdb id {TvdbId} has no matching series; will confirm on next sync before removing", cachedId);
+                _logger.LogDebug("Theme for series {SeriesId} has no matching series; will confirm on next sync before removing", cachedId);
                 continue;
             }
 
-            _logger.LogInformation("Removing orphaned theme for tvdb id {TvdbId}", cachedId);
-            DeleteThemeItem(cachedId);
+            _logger.LogInformation("Removing orphaned theme for series {SeriesId}", cachedId);
+            if (state.Managed) DeleteThemeItem(cachedId);
             _cache.Remove(cachedId);
         }
     }
@@ -507,6 +374,7 @@ public class ThemeManager
                 Recursive = true
             })
             .OfType<Series>()
+            .DistinctBy(series => series.Id)
             .ToList();
     }
 }

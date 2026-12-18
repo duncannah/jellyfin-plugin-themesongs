@@ -1,18 +1,19 @@
 name: "Theme Songs"
 guid: "511e6f85-5f50-49d0-980b-06ecafcf3596"
 imageUrl: ""
-version: 12
+version: "12.1.0.0"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
-owner: "SalGnt"
-overview: "Add TV show theme songs"
+owner: "duncannah"
+overview: "Play TV themes from Plex in Jellyfin"
 description: >
-  Fetches TV show theme songs from a theme service URL, caches them in the server data directory and registers them as native Jellyfin theme songs. They play automatically when browsing a show, without touching your media folders or spinning up media disks.
+  Download TV themes from Plex. Store audio in Jellyfin data or alongside each series.
 
 category: "MoviesAndShows"
 artifacts:
   - "Jellyfin.Plugin.ThemeSongs.dll"
 changelog: |-
-  - Migrated to Jellyfin 12.0 and .NET 10.
-  - Use audio ownership for theme associations and restore cached theme records after library refresh.
-  - Fixed the theme song sync task sending a separate "Added to Jellyfin" notification per show instead of one for the whole sync.
+  - Download themes from Plex with a Plex token. No Plex server is needed.
+  - Use Jellyfin’s TMDB ID first and IMDb ID second.
+  - Keep themes in Jellyfin data by default or save theme.mp3 alongside each series.
+  - Preserve existing themes and reuse tracked legacy cache files.

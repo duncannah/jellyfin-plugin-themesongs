@@ -94,14 +94,7 @@ public sealed class ThemeSongsEventListener : IHostedService, IDisposable
     {
         if (e.Item is Series series)
         {
-            try
-            {
-                _themeManager.HandleSeriesRemoved(series);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Theme cleanup failed for removed series {Name}", series.Name);
-            }
+            RunInBackground(() => _themeManager.HandleSeriesRemovedAsync(series, _cts.Token), series.Name);
         }
     }
 

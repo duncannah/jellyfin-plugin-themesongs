@@ -31,7 +31,7 @@ public class ResetThemesTask : IScheduledTask
     public string Key => "ThemeSongsReset";
 
     /// <inheritdoc />
-    public string Description => "Unlinks all theme songs from series and deletes the cached theme files. The next sync will re-download and re-link everything from scratch.";
+    public string Description => "Remove tracked themes from the Jellyfin data directory and their registrations. Keep all media library files.";
 
     /// <inheritdoc />
     public string Category => "Theme Songs";

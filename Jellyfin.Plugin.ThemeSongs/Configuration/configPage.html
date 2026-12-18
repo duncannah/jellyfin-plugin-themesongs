@@ -4,7 +4,7 @@
     <title>Theme Songs</title>
 </head>
 <body>
-    <div id="ThemeSongsConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+    <div id="ThemeSongsConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-select,emby-input,emby-button,emby-checkbox">
         <div data-role="content">
             <div class="content-primary">
                 <form id="ThemeSongsConfigForm">
@@ -14,10 +14,15 @@
                         </div>
 
                         <div class="inputContainer">
-                            <input is="emby-input" type="text" id="ThemeUrlTemplate" required label="Theme URL template" />
-                            <div class="fieldDescription">
-                                Required. URL of the theme service. The <code>{tvdbId}</code> placeholder is replaced with the numeric TheTVDB id of the series.</code>.
-                            </div>
+                            <input is="emby-input" type="password" id="PlexToken" required autocomplete="off" label="Plex authentication token" />
+                            <div class="fieldDescription">Plex uses the TMDB ID first and then the IMDb ID. Jellyfin stores the token in the plugin configuration.</div>
+                        </div>
+                        <div class="selectContainer">
+                            <select is="emby-select" id="Storage" label="Storage location">
+                                <option value="DataDirectory">Jellyfin data directory</option>
+                                <option value="MediaLibrary">Media library directory</option>
+                            </select>
+                            <div class="fieldDescription">Media library mode saves theme.mp3 in each series folder. Scan the library for playback. Existing themes take priority. Reset and cleanup only affect the data cache.</div>
                         </div>
 
                         <div class="inputContainer">
@@ -59,7 +64,7 @@
                         </div>
 
                         <div class="fieldDescription" style="margin-top: 1em;">
-                            Themes are stored in the server data directory (<code>data/themesongs</code>) and played through Jellyfin's native theme song support. Make sure "Play theme songs" is enabled in the client's display settings. Run the "Sync TV theme songs" scheduled task to fetch themes immediately.
+                            Make sure "Play theme songs" is enabled in the client's display settings. Run the "Sync TV theme songs" scheduled task to fetch themes immediately.
                         </div>
                     </div>
                 </form>
@@ -73,7 +78,8 @@
                 function loadConfig(page) {
                     Dashboard.showLoadingMsg();
                     ApiClient.getPluginConfiguration(pluginId).then(function (config) {
-                        page.querySelector('#ThemeUrlTemplate').value = config.ThemeUrlTemplate || '';
+                        page.querySelector('#Storage').value = config.Storage;
+                        page.querySelector('#PlexToken').value = config.PlexToken || '';
                         page.querySelector('#RefreshIntervalDays').value = config.RefreshIntervalDays;
                         page.querySelector('#RetryNotFoundDays').value = config.RetryNotFoundDays;
                         page.querySelector('#MaxConcurrentDownloads').value = config.MaxConcurrentDownloads;
@@ -92,7 +98,8 @@
                     Dashboard.showLoadingMsg();
                     var page = document.querySelector('#ThemeSongsConfigPage');
                     ApiClient.getPluginConfiguration(pluginId).then(function (config) {
-                        config.ThemeUrlTemplate = page.querySelector('#ThemeUrlTemplate').value;
+                        config.Storage = page.querySelector('#Storage').value;
+                        config.PlexToken = page.querySelector('#PlexToken').value.trim();
                         config.RefreshIntervalDays = parseInt(page.querySelector('#RefreshIntervalDays').value, 10) || 0;
                         config.RetryNotFoundDays = parseInt(page.querySelector('#RetryNotFoundDays').value, 10) || 7;
                         config.MaxConcurrentDownloads = parseInt(page.querySelector('#MaxConcurrentDownloads').value, 10) || 4;

@@ -7,12 +7,9 @@ namespace Jellyfin.Plugin.ThemeSongs.Configuration;
 /// </summary>
 public class PluginConfiguration : BasePluginConfiguration
 {
-    /// <summary>
-    /// Gets or sets the theme URL template. The <c>{tvdbId}</c> placeholder is
-    /// replaced with the numeric TheTVDB id of the series. This has no default
-    /// value and must be configured by the administrator before syncing will work.
-    /// </summary>
-    public string ThemeUrlTemplate { get; set; } = string.Empty;
+    public string PlexToken { get; set; } = string.Empty;
+
+    public ThemeStorage Storage { get; set; } = ThemeStorage.DataDirectory;
 
     /// <summary>
     /// Gets or sets how often (in days) an already cached theme is revalidated
@@ -44,3 +41,5 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public bool CleanOrphanedThemes { get; set; } = true;
 }
+
+public enum ThemeStorage { DataDirectory, MediaLibrary }
